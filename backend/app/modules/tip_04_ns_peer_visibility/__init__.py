@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import json
-import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,9 +25,8 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.db import 连接
-
-
-刀口锁 = threading.RLock()
+from app.locks import 刀口锁
+from app.modules import 窥视接管券 as 接管券
 
 默认规则版本 = "peek-v1-row"
 支持政策 = ("row", "derive")
@@ -84,7 +82,8 @@ def 此刻() -> str:
 
 def _确保表(c) -> None:
     c.executescript(建表)
-    
+    接管券.初始化(c)
+
     if not c.execute("SELECT 1 FROM 窥视规则表 LIMIT 1").fetchone():
         c.execute(
             "INSERT INTO 窥视规则表(peek_rule_ver,落账政策,生效时,说明) "
@@ -284,6 +283,18 @@ def 共享(body: 共享入):
             "UPDATE 挂载账 SET 传播='shared' WHERE 挂载号=?",
             (body.挂载号,),
         )
+        # 硬约束 22「共享落成须同票写下名空间、对端键、可见快照摘要、落券时刻」：
+        # 券与关系 / 窥视行 / 徽章在同一事务内，失败整体卷回，禁半私有。
+        券 = 接管券.领券(
+            c,
+            {
+                "关系号": 关系号,
+                "本端挂载号": m["挂载号"],
+                "本端名空间键": m["名空间键"],
+                "对端名空间键": body.对端名空间键,
+            },
+            m,
+        )
         c.commit()
         return {
             "挂载号": body.挂载号,
@@ -292,6 +303,7 @@ def 共享(body: 共享入):
             "peek_rule_ver": 规则["peek_rule_ver"],
             "对端名空间键": body.对端名空间键,
             "对端账落行": 1 if 规则["落账政策"] == "row" else 0,
+            "接管券": 券,
         }
 
 
@@ -324,6 +336,10 @@ def 卸本挂(mount_id: str):
             "UPDATE 挂载账 SET 状态='已卸', 卸载时=?, 传播='private' WHERE 挂载号=?",
             (此刻(), 挂载号),
         )
+        # 卸本挂已整条撤掉对端通道：在手的券作废（防悬空挡再共享），
+        # 亮着的接管缺口结清通道态（记录保留作为半私有证据）。
+        接管券.作废挂载券(c, 挂载号)
+        接管券.结清缺口(c, 挂载号)
         c.commit()
         残留行 = c.execute(
             "SELECT COUNT(*) n FROM 窥视行表 WHERE 本端挂载号=? AND valid=1",
